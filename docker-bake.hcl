@@ -233,7 +233,7 @@ target "tailscale" {
     "org.opencontainers.image.source"      = REPO_URL
     "org.opencontainers.image.url"         = REPO_URL
     "org.opencontainers.image.vendor"      = "Kairos"
-    "org.opencontainers.image.base.name"   = "docker.io/library/golang:1.27.4-alpine"
+    "org.opencontainers.image.base.name"   = "docker.io/library/golang:1.27.5-alpine"
     "io.kairos.hadron.layer.support"       = "official"
   }
   platforms = PLATFORMS
