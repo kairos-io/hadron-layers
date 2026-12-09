@@ -13,19 +13,19 @@ RUN curl -L https://gnupg.org/ftp/gcrypt/gnupg/gnupg-${GNUPG_VERSION}.tar.bz2 -o
 ARG LIBGPG_ERROR_VERSION=1.62
 RUN curl -L https://gnupg.org/ftp/gcrypt/gpgrt/libgpg-error-${LIBGPG_ERROR_VERSION}.tar.bz2 -o libgpg-error.tar.bz2
 
-ARG LIBGCRYPT_VERSION=1.12.4
+ARG LIBGCRYPT_VERSION=1.12.5
 RUN curl -L https://gnupg.org/ftp/gcrypt/libgcrypt/libgcrypt-${LIBGCRYPT_VERSION}.tar.bz2 -o libgcrypt.tar.bz2
 
 ARG LIBASSUAN_VERSION=3.0.2
 RUN curl -L https://gnupg.org/ftp/gcrypt/libassuan/libassuan-${LIBASSUAN_VERSION}.tar.bz2 -o libassuan.tar.bz2
 
-ARG LIBKSBA_VERSION=1.9.1
+ARG LIBKSBA_VERSION=1.9.2
 RUN curl -L https://gnupg.org/ftp/gcrypt/libksba/libksba-${LIBKSBA_VERSION}.tar.bz2 -o libksba.tar.bz2
 
 ARG NPTH_VERSION=1.8
 RUN curl -L https://gnupg.org/ftp/gcrypt/npth/npth-${NPTH_VERSION}.tar.bz2 -o npth.tar.bz2
 
-ARG SQLITE3_VERSION=3.54.1
+ARG SQLITE3_VERSION=3.55.0
 RUN curl -L https://github.com/sqlite/sqlite/archive/refs/tags/version-${SQLITE3_VERSION}.tar.gz -o sqlite3.tar.gz
 
 RUN tar -xf gnupg.tar.bz2 && mv gnupg-* gnupg
