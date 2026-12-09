@@ -45,10 +45,10 @@ RUN JSON_GLIB_SERIES="${JSON_GLIB_VERSION%.*}" && \
 ARG GETTEXT_VERSION=1.0
 RUN curl -fL https://ftp.gnu.org/pub/gnu/gettext/gettext-${GETTEXT_VERSION}.tar.gz -o gettext.tar.gz
 
-ARG SQLITE3_VERSION=3.54.1
+ARG SQLITE3_VERSION=3.55.0
 RUN curl -fL https://github.com/sqlite/sqlite/archive/refs/tags/version-${SQLITE3_VERSION}.tar.gz -o sqlite3.tar.gz
 
-ARG LIBFFI_VERSION=3.8.2
+ARG LIBFFI_VERSION=3.8.3
 RUN curl -fL https://github.com/libffi/libffi/releases/download/v${LIBFFI_VERSION}/libffi-${LIBFFI_VERSION}.tar.gz -o libffi.tar.gz
 
 # libucontext provides POSIX ucontext functions absent from musl libc.
