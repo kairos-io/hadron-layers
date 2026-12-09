@@ -24,7 +24,7 @@ ARG HADRON_VERSION
 # them in step with Hadron's Dockerfile under the same name. LIBTIRPC_VERSION
 # matches the libtirpc in the base image, which is the copy vmtoolsd uses at
 # runtime.
-ARG OPENVM_TOOLS_VERSION=13.1.0
+ARG OPENVM_TOOLS_VERSION=13.1.10
 ARG MSPACK_VERSION=1.12
 ARG GLIB_VERSION=2.90.2
 ARG PCRE2_VERSION=10.49
