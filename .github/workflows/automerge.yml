@@ -1,0 +1,41 @@
+name: Enable auto-merge
+
+# Every pull request gets auto-merge switched on when it opens. It does not
+# bypass anything: the main ruleset still wants one approving review and the
+# layers-ci check, and the merge queue still does the merge. Auto-merge only
+# means a PR goes into the queue by itself once the review is in and layers-ci
+# is green, so nobody has to come back and press the button.
+#
+# The queue does the merge, not this workflow, so the merge starts a push run
+# on main and the layers get published (see the note in build.yml about merges
+# made with the GITHUB_TOKEN).
+#
+# pull_request_target is needed so PRs from forks (the autobumper opens its
+# PRs from ci-forks/hadron-layers) get a token that can write. This is safe
+# because the job never checks out or runs anything from the PR.
+
+on:
+  pull_request_target:
+    branches:
+      - main
+    types:
+      - opened
+      - reopened
+      - ready_for_review
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  automerge:
+    name: Enable auto-merge
+    # Drafts are not ready for review, so they wait until they are marked ready.
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enable auto-merge
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: gh pr merge --auto "$PR_URL"
