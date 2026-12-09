@@ -251,7 +251,7 @@ jobs:
           METADATA: ${{ steps.build.outputs.metadata }}
           VERSION: ${{ steps.version.outputs.value }}
           REGISTRY: ghcr.io/kairos-io/hadron-layers
-          AURORABOOT_IMAGE: quay.io/kairos/auroraboot:v4.8.0
+          AURORABOOT_IMAGE: quay.io/kairos/auroraboot:v4.9.0
         run: |
           mkdir -p /tmp/sysext
           if [[ "$EVENT_NAME" == "pull_request" ]]; then
