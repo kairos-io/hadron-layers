@@ -74,18 +74,6 @@ sources:
     transformers:
       - trimprefix: npth-
 
-  sqlite3:
-    kind: gittag
-    spec:
-      url: https://github.com/sqlite/sqlite.git
-      lsremote: true
-      versionfilter:
-        kind: regex/semver
-        regex: '^version-([0-9]+\.[0-9]+\.[0-9]+)$'
-        pattern: "*"
-    transformers:
-      - trimprefix: version-
-
 targets:
   gnupg_version:
     name: 'GNUPG_VERSION in gpg/Dockerfile updated to {{ source "gnupg" }}'
@@ -146,13 +134,3 @@ targets:
         keyword: ARG
         matcher: NPTH_VERSION
     sourceid: npth
-
-  sqlite3_version:
-    name: 'SQLITE3_VERSION in gpg/Dockerfile updated to {{ source "sqlite3" }}'
-    kind: dockerfile
-    spec:
-      file: gpg/Dockerfile
-      instruction:
-        keyword: ARG
-        matcher: SQLITE3_VERSION
-    sourceid: sqlite3
