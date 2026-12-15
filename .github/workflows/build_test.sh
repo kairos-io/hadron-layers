@@ -284,11 +284,45 @@ if grep -q '^variable "HADRON_TOOLCHAIN_VERSION"' "$bake_file"; then
   echo "docker-bake.hcl must not define HADRON_TOOLCHAIN_VERSION; use HADRON_VERSION for the toolchain and the base image" >&2
   exit 1
 fi
-if grep -E '^\s*HADRON_TOOLCHAIN_VERSION\s*=' "$bake_file" | grep -vE '=\s*(HADRON_VERSION|ZFS_HADRON_VERSION)\s*$' | grep -q .; then
-  echo "docker-bake.hcl must set HADRON_TOOLCHAIN_VERSION from HADRON_VERSION (or ZFS_HADRON_VERSION for zfs)" >&2
+# A kernel-module layer builds one target per kernel, each from the Hadron
+# release of its KERNELS entry (k.hadron), for toolchain and base alike.
+if grep -E '^\s*HADRON_TOOLCHAIN_VERSION\s*=' "$bake_file" | grep -vE '=\s*(HADRON_VERSION|k\.hadron)\s*$' | grep -q .; then
+  echo "docker-bake.hcl must set HADRON_TOOLCHAIN_VERSION from HADRON_VERSION (or from k.hadron in a kernel-module layer)" >&2
   exit 1
 fi
 echo 'one Hadron version for toolchain and base'
+
+# KERNEL_LAYERS is the one place a layer is marked kernel-dependent, and the
+# workflow reads it to plan the per-kernel builds. A layer named there must
+# have a target that builds it once per kernel of its range, with the exact
+# kernel in its labels and tags; a target that does so must be named there.
+kernel_layers=$(awk '
+  /^variable "KERNEL_LAYERS"/ { armed = 1; next }
+  armed && /^}/ { exit }
+  armed && $1 == "default" { next }
+  armed && /^[[:space:]]+[a-z0-9-]+[[:space:]]*=/ { print $1 }
+' "$bake_file")
+if [[ -z "$kernel_layers" ]]; then
+  echo "read no layer out of KERNEL_LAYERS in docker-bake.hcl. The file was reshaped; teach this check the new shape." >&2
+  exit 1
+fi
+for layer in $kernel_layers; do
+  block=$(awk -v t="target \"$layer\" {" '$0 == t { armed = 1 } armed { print } armed && /^}/ { exit }' "$bake_file")
+  for want in "matrix     = { k = kernels_for(\"$layer\") }" "name       = kernel_target(\"$layer\", k)" \
+    "kernel_labels(k)" "tags      = kernel_tags(\"$layer\", k)" "KERNEL_VERSION           = k.version"; do
+    if [[ "$block" != *"$want"* ]]; then
+      echo "layer '$layer' is in KERNEL_LAYERS but its target in docker-bake.hcl lacks: $want" >&2
+      exit 1
+    fi
+  done
+done
+while read -r layer; do
+  if ! grep -qx "$layer" <<<"$kernel_layers"; then
+    echo "target '$layer' builds per kernel but is not in KERNEL_LAYERS of docker-bake.hcl" >&2
+    exit 1
+  fi
+done < <(sed -n 's/.*kernels_for("\([^"]*\)").*/\1/p' "$bake_file" | sort -u)
+echo 'kernel-module layers are declared in KERNEL_LAYERS and built per kernel'
 
 # The ruleset requires layers-ci in the merge queue, so the workflow must run
 # there, and must not rebuild or publish anything: the pull request already

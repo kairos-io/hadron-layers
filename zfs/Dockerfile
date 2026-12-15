@@ -9,25 +9,23 @@
 # from docker-bake.hcl. The consumer must run a Hadron release whose kernel
 # matches this toolchain.
 #
-# This layer is pinned to Hadron v0.6.1 (kernel 7.2.11), not to the newest
-# Hadron. OpenZFS 2.4.4 supports kernels up to 7.2 (its META says
-# Linux-Maximum 7.2), and configure refuses to build against a newer one:
+# CI builds this layer once per kernel of the KERNELS list in docker-bake.hcl
+# that the pinned OpenZFS release supports. Each release declares the newest
+# kernel series it supports in META (Linux-Maximum), and configure refuses a
+# newer kernel:
 #     Cannot build against kernel version 7.3.1-hadron.
 #     The maximum supported kernel version is 7.2.
-# Hadron v0.6.2 and later ship kernel 7.3.x. Support for Linux 7.3 is in
-# OpenZFS master (2.4.99, META Linux-Maximum 7.3 since commit a128b8a07) but in
-# no release yet. The first OpenZFS release whose META lists Linux-Maximum 7.3
-# or higher is the one to move to; then raise the pin to a newer Hadron.
-# Until then, to run ZFS on Hadron v0.6.2 or later, build your own from that
-# release of OpenZFS, or from master:
+# docker-bake.hcl keeps that value as ZFS_LINUX_MAXIMUM and skips the kernels
+# above it. To build for a Hadron whose kernel the pinned release does not
+# support, build your own from a newer OpenZFS release or from master:
 #     docker build --build-arg HADRON_TOOLCHAIN_VERSION=<hadron version> \
 #                  --build-arg HADRON_VERSION=<hadron version> \
-#                  --build-arg ZFS_VERSION=<release with Linux 7.3 support> zfs
+#                  --build-arg ZFS_VERSION=<release that supports it> zfs
 ARG ZFS_VERSION=2.4.5
 ARG TIRPC_VERSION=1.3.6
 ARG TIRPC_SHA256=bbd26a8f0df5690a62a47f6aa30f797f3ef8d02560d1bc449a83066b5a1d3508
-ARG HADRON_TOOLCHAIN_VERSION=v0.6.1
-ARG HADRON_VERSION=v0.6.1
+ARG HADRON_TOOLCHAIN_VERSION=v0.8.1
+ARG HADRON_VERSION=v0.8.1
 
 FROM ghcr.io/kairos-io/hadron-toolchain:${HADRON_TOOLCHAIN_VERSION} AS zfs-source
 ARG ZFS_VERSION=2.4.5
@@ -150,11 +148,20 @@ COPY --from=merge /dest/ /
 # base: HADRON_TOOLCHAIN_VERSION and HADRON_VERSION are bumped by different
 # bots, and while they disagree the dependency checks are skipped instead of
 # failing both bump PRs.
+#
+# KERNEL_VERSION is the kernel docker-bake.hcl labels and tags this build with.
+# The module must have been built for it, so a KERNELS entry that names the
+# wrong Hadron release fails here. A standalone build that does not pass it
+# skips the check.
 FROM ghcr.io/kairos-io/hadron:${HADRON_VERSION} AS test
+ARG KERNEL_VERSION
 COPY --from=default /usr/lib/modules/ /tmp/layer-modules/
 COPY --from=default / /
 RUN set -eux; \
     kver=$(ls /tmp/layer-modules); \
+    if [ -n "${KERNEL_VERSION}" ]; then \
+      case "${kver}" in "${KERNEL_VERSION}"|"${KERNEL_VERSION}"[-+]*) ;; *) echo "module built for ${kver}, expected kernel ${KERNEL_VERSION}" >&2; exit 1 ;; esac; \
+    fi; \
     ko=$(find "/usr/lib/modules/${kver}/updates" \( -name 'zfs.ko' -o -name 'zfs.ko.*' \) | head -1); \
     test -n "${ko}"; \
     modinfo "${ko}" | grep -q "^vermagic: *${kver} "; \
