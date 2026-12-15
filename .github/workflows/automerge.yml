@@ -13,6 +13,13 @@ name: Enable auto-merge
 # pull_request_target is needed so PRs from forks (the autobumper opens its
 # PRs from ci-forks/hadron-layers) get a token that can write. This is safe
 # because the job never checks out or runs anything from the PR.
+#
+# A PR that changes a workflow file (for example an autobumper PR that bumps a
+# version pinned in build.yml) is skipped with a notice. GitHub refuses to let
+# the GITHUB_TOKEN switch on auto-merge for such a PR ("without `workflows`
+# permission"), and no permissions: key can grant that, so the job would only
+# leave a red check. A human merges those. Only the YAML files count: this
+# directory also holds build_test.sh, which is not a workflow.
 
 on:
   pull_request_target:
@@ -38,4 +45,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_URL: ${{ github.event.pull_request.html_url }}
-        run: gh pr merge --auto "$PR_URL"
+        run: |
+          # Read the list first: under pipefail, grep -q quitting early could
+          # SIGPIPE gh and flip the result.
+          files=$(gh pr diff "$PR_URL" --name-only)
+          if printf '%s\n' "$files" | grep -qE '^\.github/workflows/[^/]+\.ya?ml$'; then
+            echo "::notice::This PR changes a workflow file, which the GITHUB_TOKEN cannot auto-merge. Merge it by hand."
+            exit 0
+          fi
+          gh pr merge --auto "$PR_URL"
