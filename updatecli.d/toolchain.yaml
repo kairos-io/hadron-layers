@@ -8,23 +8,22 @@ sources:
       owner: kairos-io
       repository: hadron
 
-  kernel_series:
-    # The kernel series of that Hadron release, read from the KERNEL_VERSION
-    # build argument of its Dockerfile (7.3.5 gives 7.3.x). The kernel module
-    # layers label themselves with it, so it moves with HADRON_VERSION.
+  kernels:
+    # The kernels the kernel-module layers are built for: the kernel of the
+    # newest Hadron release and the three distinct kernels before it, each
+    # with the newest Hadron release that shipped it. Read from the
+    # KERNEL_VERSION build argument of each release's Dockerfile, printed on
+    # one line as 7.3.8=v0.8.1,7.3.7=v0.8.0,...
     kind: shell
     dependson:
       - source#hadron
     spec:
-      command: >-
-        sh -c 'curl -fsSL "https://raw.githubusercontent.com/kairos-io/hadron/{{ source "hadron" }}/Dockerfile"
-        | sed -n "s/^ARG KERNEL_VERSION=\([0-9]*\.[0-9]*\)\..*/\1.x/p" | head -1 | grep .'
+      command: .github/scripts/hadron-kernels.sh
 
 targets:
   hadron_bake:
     # HADRON_VERSION is the Hadron base image tag of every layer's test stage.
     # It is the same release tag as the toolchain, so both move together.
-    # ZFS_HADRON_VERSION is a separate, pinned variable and is left alone.
     name: 'HADRON_VERSION in docker-bake.hcl updated to {{ source "hadron" }}'
     kind: hcl
     spec:
@@ -32,10 +31,18 @@ targets:
       path: variable.HADRON_VERSION.default
     sourceid: hadron
 
-  kernel_series_bake:
-    name: 'HADRON_KERNEL_SERIES in docker-bake.hcl updated to {{ source "kernel_series" }}'
-    kind: hcl
+  kernels_bake:
+    # Rewrites the KERNELS list between its BEGIN and END markers. Merging the
+    # pull request builds every kernel-module layer for the new kernel. The
+    # script exits 2 when it changed the file.
+    name: 'KERNELS in docker-bake.hcl updated to {{ source "kernels" }}'
+    kind: shell
+    sourceid: kernels
     spec:
-      file: docker-bake.hcl
-      path: variable.HADRON_KERNEL_SERIES.default
-    sourceid: kernel_series
+      command: .github/scripts/hadron-kernels.sh --write docker-bake.hcl
+      changedif:
+        kind: exitcode
+        spec:
+          success: 0
+          warning: 2
+          failure: 1

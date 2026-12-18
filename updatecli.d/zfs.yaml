@@ -22,6 +22,18 @@ sources:
     transformers:
       - trimprefix: zfs-
 
+  linux_maximum:
+    # The newest kernel series that release supports, from the Linux-Maximum
+    # line of its META file. docker-bake.hcl builds the zfs layer only for the
+    # kernels of KERNELS up to it and warns about the rest.
+    kind: shell
+    dependson:
+      - source#zfs
+    spec:
+      command: >-
+        sh -c 'curl -fsSL "https://raw.githubusercontent.com/openzfs/zfs/zfs-{{ source "zfs" }}/META"
+        | sed -n "s/^Linux-Maximum: *\([0-9][0-9.]*\).*/\1/p" | head -1 | grep .'
+
 targets:
   zfs_version:
     name: 'ZFS_VERSION in zfs/Dockerfile updated to {{ source "zfs" }}'
@@ -32,3 +44,11 @@ targets:
         keyword: ARG
         matcher: ZFS_VERSION
     sourceid: zfs
+
+  zfs_linux_maximum:
+    name: 'ZFS_LINUX_MAXIMUM in docker-bake.hcl updated to {{ source "linux_maximum" }}'
+    kind: hcl
+    spec:
+      file: docker-bake.hcl
+      path: variable.ZFS_LINUX_MAXIMUM.default
+    sourceid: linux_maximum

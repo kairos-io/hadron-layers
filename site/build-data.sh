@@ -99,8 +99,18 @@ compat_per_tag() {
       | . + {hadron_compat: ($m.hc // "*"), kernel_compat: ($m.kc // "*")})' <<<"$tags"
 }
 
+## A kernel-module layer has one bake target per kernel (drbd-k7-3-8, ...),
+## all publishing to the same image. List the layer once, under its directory
+## name (the target context), described by the target that also carries the
+## plain version tag, the build for its newest kernel.
+layer_targets=$(jq -r '
+    .target | to_entries
+    | group_by(.value.context // .key)
+    | map((map(select((.value.tags | length) > 1)) + .)[0] | "\(.value.context // .key) \(.key)")
+    | .[]' <<<"$bake")
+
 layers='[]'
-for target in $(jq -r '.target | keys[]' <<<"$bake"); do
+while read -r name target <&3; do
   title=$(jq -r --arg t "$target" '.target[$t].labels["org.opencontainers.image.title"] // $t' <<<"$bake")
   description=$(jq -r --arg t "$target" '.target[$t].labels["org.opencontainers.image.description"] // ""' <<<"$bake")
   source_url=$(jq -r --arg t "$target" '.target[$t].labels["org.opencontainers.image.source"] // ""' <<<"$bake")
@@ -148,7 +158,7 @@ for target in $(jq -r '.target | keys[]' <<<"$bake"); do
   ## name like `hadron-layers/git` needs its slash escaped to `%2F`).
   pkg_enc="${pkg//\//%2F}"
 
-  echo "  - ${target}: querying versions for ${NAMESPACE}/${pkg}..." >&2
+  echo "  - ${name}: querying versions for ${NAMESPACE}/${pkg}..." >&2
 
   ## Fetch every published version. --paginate walks all pages.
   ## metadata.container.tags is an array (one image can carry multiple tags),
@@ -168,10 +178,10 @@ for target in $(jq -r '.target | keys[]' <<<"$bake"); do
   ## Sysext artifacts use a separate nested package and architecture-suffixed
   ## tags. A missing package is expected while artifacts are being introduced,
   ## so leave the layer tags intact with an empty sysext object.
-  sysext_pkg="hadron-layers/sysext/${target}"
+  sysext_pkg="hadron-layers/sysext/${name}"
   sysext_pkg_enc="${sysext_pkg//\//%2F}"
   if ! sysext_raw=$(gh api --paginate "/orgs/${NAMESPACE}/packages/container/${sysext_pkg_enc}/versions" 2>/dev/null); then
-    echo "    (no sysext package found for ${target})" >&2
+    echo "    (no sysext package found for ${name})" >&2
     sysext_raw='[]'
   fi
 
@@ -215,7 +225,7 @@ for target in $(jq -r '.target | keys[]' <<<"$bake"); do
   fi
 
   layers=$(jq \
-    --arg name "$target" \
+    --arg name "$name" \
     --arg title "$title" \
     --arg description "$description" \
     --arg image "$image" \
@@ -239,7 +249,7 @@ for target in $(jq -r '.target | keys[]' <<<"$bake"); do
       latest: $latest,
       tags: $tags
     }]' <<<"$layers")
-done
+done 3<<<"$layer_targets"
 
 jq -n \
   --arg repo "$REPO" \

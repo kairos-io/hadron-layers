@@ -31,6 +31,11 @@ on:
   schedule:
     - cron: '0 4 * * 0,2,4'
   workflow_dispatch:
+    inputs:
+      rebuild:
+        description: Rebuild every kernel build of the kernel-module layers, even the ones already published from the same recipe
+        type: boolean
+        default: false
 # Serialize runs per ref so only one main build runs at a time.
 # Pushes and scheduled runs on main queue and run in order
 # (cancel-in-progress: false) to avoid
@@ -50,13 +55,18 @@ jobs:
   # per-layer GHA cache (scope=<layer>, mode=max) short-circuits work when a
   # layer's inputs are unchanged, so change-detection at the workflow level
   # would only duplicate what BuildKit already does.
+  #
+  # The kernel-module layers (KERNEL_LAYERS in docker-bake.hcl) are the
+  # exception. Each is built once per kernel in KERNELS, and a kernel build
+  # whose tag is already published from the same recipe is skipped, see
+  # .github/scripts/layer-matrix.rb.
   discover:
     name: Discover layers
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
-      matrix: ${{ steps.discover.outputs.matrix }}
-      build_matrix: ${{ steps.runners.outputs.build_matrix }}
+      build_matrix: ${{ steps.matrix.outputs.build_matrix }}
+      merge_matrix: ${{ steps.matrix.outputs.merge_matrix }}
       sysext_skip_layers: ${{ steps.settings.outputs.sysext_skip_layers }}
     steps:
       - name: Checkout code
@@ -74,6 +84,9 @@ jobs:
       - name: Test releases.json generation
         run: ./site/build-data_test.sh
 
+      - name: Test the build matrix script
+        run: ./.github/scripts/layer-matrix_test.sh
+
       - name: Read publishing settings
         id: settings
         run: |
@@ -89,7 +102,8 @@ jobs:
         id: discover
         run: |
           # Convention: every top-level directory with a Dockerfile is a layer,
-          # and the bake target name matches the directory name.
+          # and the bake target (or, for a kernel-module layer, the group of
+          # its kernel targets) is named after the directory.
           MATRIX=$(find . -mindepth 2 -maxdepth 2 -name "Dockerfile" -not -path '*/.*/*' \
             | sed 's|^\./||; s|/Dockerfile$||' \
             | sort \
@@ -97,25 +111,19 @@ jobs:
           echo "Layers: $MATRIX"
           echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
 
+      # bake --print and --list need a buildx that knows them.
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
       # One build job per layer and arch, each with the runner that
-      # .github/runners.yaml gives it.
-      - name: Pick runners
-        id: runners
+      # .github/runners.yaml gives it, and for a kernel-module layer one per
+      # kernel as well. The merge matrix has one entry per image tag to set.
+      - name: Plan builds
+        id: matrix
         env:
           LAYERS: ${{ steps.discover.outputs.matrix }}
-        run: |
-          ruby -ryaml -rjson -e '
-            cfg = YAML.safe_load_file(".github/runners.yaml")
-            layers = JSON.parse(ENV.fetch("LAYERS"))
-            heavy = cfg.fetch("heavy_layers")
-            unknown = heavy - layers
-            abort "runners.yaml heavy_layers names a layer that does not exist: #{unknown.join(", ")}" unless unknown.empty?
-            jobs = layers.product(%w[amd64 arm64]).map do |layer, arch|
-              kind = heavy.include?(layer) ? "heavy" : "light"
-              { "layer" => layer, "arch" => arch, "runner" => cfg.fetch(kind).fetch(arch) }
-            end
-            puts "build_matrix=#{JSON.generate(jobs)}"
-          ' | tee -a "$GITHUB_OUTPUT"
+          REBUILD: ${{ inputs.rebuild || false }}
+        run: ruby .github/scripts/layer-matrix.rb
 
   # Build each layer once per architecture on a NATIVE runner (no QEMU) so the
   # arm64 compile is as fast as amd64. Each (layer, arch) job pushes its image
@@ -128,7 +136,7 @@ jobs:
   # Within a job the smoke test and build share one BuildKit instance and one
   # scope, with the build step as the sole cache-to writer.
   build:
-    name: Build ${{ matrix.layer }} (${{ matrix.arch }})
+    name: Build ${{ matrix.id }} (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     needs: discover
     # The pull request already built exactly this content. The queue does not
@@ -158,68 +166,55 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Keep this convention in sync with the merge job below.
-      - name: Extract software version
-        id: version
-        env:
-          LAYER: ${{ matrix.layer }}
-        run: |
-          VERSION=$(grep -E '^ARG [A-Z][A-Z_0-9]*_VERSION=' "$LAYER/Dockerfile" \
-            | grep -vE '^ARG (HADRON_TOOLCHAIN_VERSION|HADRON_VERSION)=' \
-            | head -1 \
-            | cut -d= -f2)
-          if [[ -z "$VERSION" ]]; then
-            echo "Error: no software _VERSION ARG found in $LAYER/Dockerfile"
-            exit 1
-          fi
-          echo "value=$VERSION" >> "$GITHUB_OUTPUT"
-
       # Build the Dockerfile's `test` stage and let any RUN in it execute. A
       # non-zero exit fails this job and prevents the build below from running.
       # Now runs natively on this arch, so arm64 gets real test coverage cheaply.
       # Reads the (layer, arch) cache only; the build step is the sole cache-to
       # writer, and the two steps share this job's local BuildKit cache so the
       # stages compiled here are reused by the build step for free.
-      - name: Smoke test ${{ matrix.layer }} (${{ matrix.arch }})
+      - name: Smoke test ${{ matrix.id }} (${{ matrix.arch }})
         uses: docker/bake-action@v7
         with:
-          targets: ${{ matrix.layer }}
+          targets: ${{ matrix.target }}
           push: false
           set: |
             *.target=test
             *.output=type=cacheonly
             *.platform=linux/${{ matrix.arch }}
-            *.cache-from=type=gha,scope=${{ matrix.layer }}-${{ matrix.arch }}
+            *.cache-from=type=gha,scope=${{ matrix.id }}-${{ matrix.arch }}
 
       # Build the release image for this single arch. On push/tag it is pushed
       # by digest (untagged) so the merge job can assemble a multi-arch tag; on
       # pull_request it is only built (type=cacheonly) to validate without
-      # pushing. Sole cache-to writer of the (layer, arch) scope.
-      - name: Build ${{ matrix.layer }} (${{ matrix.arch }})
+      # pushing. Sole cache-to writer of the (layer, arch) scope. A kernel
+      # build has a scope of its own per kernel, and carries the recipe label
+      # the discover job compares to decide whether it needs building.
+      - name: Build ${{ matrix.id }} (${{ matrix.arch }})
         id: build
         uses: docker/bake-action@v7
         with:
-          targets: ${{ matrix.layer }}
+          targets: ${{ matrix.target }}
           push: false
           set: |
             *.platform=linux/${{ matrix.arch }}
-            *.output=${{ github.event_name != 'pull_request' && format('type=image,name=ghcr.io/kairos-io/hadron-layers/{0},push-by-digest=true,name-canonical=true,push=true', matrix.layer) || format('type=docker,name=hadron-layer-{0}:{1}', matrix.layer, matrix.arch) }}
+            *.output=${{ github.event_name != 'pull_request' && format('type=image,name=ghcr.io/kairos-io/hadron-layers/{0},push-by-digest=true,name-canonical=true,push=true', matrix.layer) || format('type=docker,name=hadron-layer-{0}:{1}', matrix.id, matrix.arch) }}
             *.tags=
-            *.cache-from=type=gha,scope=${{ matrix.layer }}-${{ matrix.arch }}
-            *.cache-to=type=gha,scope=${{ matrix.layer }}-${{ matrix.arch }},mode=max
+            *.cache-from=type=gha,scope=${{ matrix.id }}-${{ matrix.arch }}
+            *.cache-to=type=gha,scope=${{ matrix.id }}-${{ matrix.arch }},mode=max
+            ${{ matrix.recipe != '' && format('{0}.labels.io.kairos.hadron.layer.recipe={1}', matrix.target, matrix.recipe) || '' }}
 
       # Persist the pushed image digest so the merge job can reference it.
       - name: Export digest
         if: github.event_name != 'pull_request'
         env:
-          LAYER: ${{ matrix.layer }}
+          TARGET: ${{ matrix.target }}
           METADATA: ${{ steps.build.outputs.metadata }}
         run: |
           mkdir -p /tmp/digests
           printf '%s' "$METADATA" > /tmp/metadata.json
-          digest=$(jq -r --arg t "$LAYER" '.[$t]."containerimage.digest"' /tmp/metadata.json)
+          digest=$(jq -r --arg t "$TARGET" '.[$t]."containerimage.digest"' /tmp/metadata.json)
           if [ -z "$digest" ] || [ "$digest" = "null" ]; then
-            echo "Error: no containerimage.digest for target $LAYER in bake metadata" >&2
+            echo "Error: no containerimage.digest for target $TARGET in bake metadata" >&2
             cat /tmp/metadata.json >&2
             exit 1
           fi
@@ -229,7 +224,7 @@ jobs:
         if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v7
         with:
-          name: digests-${{ matrix.layer }}-${{ matrix.arch }}
+          name: digests-${{ matrix.id }}-${{ matrix.arch }}
           path: /tmp/digests/*
           if-no-files-found: error
           retention-days: 1
@@ -247,17 +242,18 @@ jobs:
         env:
           ARCH: ${{ matrix.arch }}
           EVENT_NAME: ${{ github.event_name }}
+          ID: ${{ matrix.id }}
           LAYER: ${{ matrix.layer }}
+          TARGET: ${{ matrix.target }}
           METADATA: ${{ steps.build.outputs.metadata }}
-          VERSION: ${{ steps.version.outputs.value }}
           REGISTRY: ghcr.io/kairos-io/hadron-layers
           AURORABOOT_IMAGE: quay.io/kairos/auroraboot:v4.9.3
         run: |
           mkdir -p /tmp/sysext
           if [[ "$EVENT_NAME" == "pull_request" ]]; then
-            source_image="hadron-layer-${LAYER}:${ARCH}"
+            source_image="hadron-layer-${ID}:${ARCH}"
           else
-            digest=$(jq -r --arg t "$LAYER" '.[$t]."containerimage.digest"' <<<"$METADATA")
+            digest=$(jq -r --arg t "$TARGET" '.[$t]."containerimage.digest"' <<<"$METADATA")
             if [[ -z "$digest" || "$digest" == "null" ]]; then
               echo "Error: no architecture-specific digest for $LAYER" >&2
               exit 1
@@ -275,20 +271,28 @@ jobs:
         if: ${{ github.event_name != 'pull_request' && !contains(fromJSON(needs.discover.outputs.sysext_skip_layers), matrix.layer) }}
         working-directory: /tmp/sysext
         env:
+          ALIAS: ${{ matrix.alias }}
           ARCH: ${{ matrix.arch }}
           LAYER: ${{ matrix.layer }}
-          VERSION: ${{ steps.version.outputs.value }}
+          TAG: ${{ matrix.tag }}
+          VERSION: ${{ matrix.version }}
           REGISTRY: ghcr.io/kairos-io/hadron-layers
         run: |
+          # A kernel build is <version>-k<kernel>-<arch>, and the newest
+          # kernel's build is also the plain <version>-<arch>.
+          tags="${TAG}-${ARCH}"
+          if [[ "$ALIAS" == "true" ]]; then
+            tags="${tags},${VERSION}-${ARCH}"
+          fi
           oras push \
             --artifact-type application/vnd.kairos.sysext.raw \
-            "${REGISTRY}/sysext/${LAYER}:${VERSION}-${ARCH}" \
+            "${REGISTRY}/sysext/${LAYER}:${tags}" \
             "${LAYER}.sysext.raw:application/vnd.kairos.sysext.raw"
 
   # Combine the per-arch digests for each layer into a single multi-arch image
   # tag. Skipped on pull_request (nothing was pushed there).
   merge:
-    name: Merge ${{ matrix.layer }} manifest
+    name: Merge ${{ matrix.id }} manifest
     runs-on: ubuntu-latest
     needs: [discover, build]
     if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
@@ -299,35 +303,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        layer: ${{ fromJson(needs.discover.outputs.matrix) }}
+        include: ${{ fromJson(needs.discover.outputs.merge_matrix) }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
 
-      # Extract the primary software version from the Dockerfile.
-      # Convention: the first ARG with a default value (ARG NAME=value) that is
-      # not the Hadron base/toolchain version (HADRON_TOOLCHAIN_VERSION,
-      # HADRON_VERSION) is the image's version tag.
-      - name: Extract software version
-        id: version
-        env:
-          LAYER: ${{ matrix.layer }}
-        run: |
-          VERSION=$(grep -E '^ARG [A-Z][A-Z_0-9]*_VERSION=' "$LAYER/Dockerfile" \
-            | grep -vE '^ARG (HADRON_TOOLCHAIN_VERSION|HADRON_VERSION)=' \
-            | head -1 \
-            | cut -d= -f2)
-          if [[ -z "$VERSION" ]]; then
-            echo "Error: no _VERSION ARG with a default value found in $LAYER/Dockerfile (or only Hadron base/toolchain versions were present)"
-            exit 1
-          fi
-          echo "value=$VERSION" >> "$GITHUB_OUTPUT"
-
+      # An entry with build false was not built on this run: it is the
+      # newest kernel build of a layer, already published, and only its plain
+      # tag is set again below.
       - name: Download digests
+        if: matrix.build
         uses: actions/download-artifact@v8
         with:
           path: /tmp/digests
-          pattern: digests-${{ matrix.layer }}-*
+          pattern: digests-${{ matrix.id }}-*
           merge-multiple: true
 
       - name: Set up Docker Buildx
@@ -341,10 +330,13 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Create multi-arch manifest
+        if: matrix.build
         working-directory: /tmp/digests
         env:
+          ALIAS: ${{ matrix.alias }}
           LAYER: ${{ matrix.layer }}
-          VERSION: ${{ steps.version.outputs.value }}
+          TAG: ${{ matrix.tag }}
+          VERSION: ${{ matrix.version }}
           REGISTRY: ghcr.io/kairos-io/hadron-layers
         run: |
           # One file per arch, named after the digest the build job pushed.
@@ -352,16 +344,33 @@ jobs:
           for digest in *; do
             sources+=("$REGISTRY/$LAYER@sha256:$digest")
           done
+          # A kernel build is tagged <version>-k<kernel>. The newest kernel's
+          # build is also tagged <version>, so a reference without the suffix
+          # keeps working.
+          tags=(-t "$REGISTRY/$LAYER:$TAG")
+          if [[ "$ALIAS" == "true" ]]; then
+            tags+=(-t "$REGISTRY/$LAYER:$VERSION")
+          fi
+          docker buildx imagetools create "${tags[@]}" "${sources[@]}"
+
+      - name: Point the plain tag at the newest kernel build
+        if: ${{ !matrix.build }}
+        env:
+          LAYER: ${{ matrix.layer }}
+          TAG: ${{ matrix.tag }}
+          VERSION: ${{ matrix.version }}
+          REGISTRY: ghcr.io/kairos-io/hadron-layers
+        run: |
           docker buildx imagetools create \
             -t "$REGISTRY/$LAYER:$VERSION" \
-            "${sources[@]}"
+            "$REGISTRY/$LAYER:$TAG"
 
       - name: Inspect image
         env:
           LAYER: ${{ matrix.layer }}
-          VERSION: ${{ steps.version.outputs.value }}
+          TAG: ${{ matrix.tag }}
           REGISTRY: ghcr.io/kairos-io/hadron-layers
-        run: docker buildx imagetools inspect "$REGISTRY/$LAYER:$VERSION"
+        run: docker buildx imagetools inspect "$REGISTRY/$LAYER:$TAG"
 
   # The one check to require on main. A matrix has one check per layer and
   # arch, and that list changes whenever a layer is added, so requiring the

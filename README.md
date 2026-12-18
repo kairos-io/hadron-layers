@@ -18,6 +18,10 @@ OCI artifacts:
 ghcr.io/kairos-io/hadron-layers/sysext/<name>:<software-version>-<arch>
 ```
 
+A kernel-module layer publishes one per kernel as well, see
+[Kernel-module layers](#kernel-module-layers):
+`<software-version>-k<kernel-version>-<arch>`.
+
 Every layer gets a sysext. Add a package to the `publishing.sysext.skip` list in
 `publishing.yaml` to skip sysext creation and publication for it. This file
 contains repository publishing settings so more artifact policies can be added
@@ -109,9 +113,12 @@ consumer can filter on them. None is required, and a missing one means no claim:
 | `io.kairos.hadron.layer.status` | `status` | `stable`, `beta`, `alpha` | `stable` |
 | `io.kairos.hadron.layer.hadron-compat` | `hadron_compat` | semver range, e.g. `>=0.6.1`, `==0.6.1` | `*` |
 | `io.kairos.hadron.layer.kernel-compat` | `kernel_compat` | semver range | `*` |
+| `io.kairos.hadron.layer.kernel-version` | | exact kernel version, e.g. `7.3.8` | not set |
 
 The compat fields are stored as text; the consumer evaluates the range. Add
-them to a target with `merge(common_labels(...), { ... })`.
+them to a target with `merge(common_labels(...), { ... })`. A kernel-module
+layer sets `kernel-compat` and `kernel-version` to the exact kernel it was
+built for, through `kernel_labels()`.
 
 ## How it works
 
@@ -150,16 +157,36 @@ The `drbd` and `zfs` layers are **out-of-tree kernel modules** and deviate from 
 - The `drbd` smoke test runs against `hadron-toolchain` (already pulled during the build; ships `kmod` for `modinfo`) rather than the `hadron` base image, and is purely static: it verifies the module is present under `updates/` and the userspace tools are installed. The `zfs` smoke test runs on the `hadron` base image instead, because its userspace links against `libudev`, which needs `libucontext` from the base image; it checks the module's vermagic against the toolchain kernel the layer was built for, runs `depmod` and `modprobe --dry-run` only when the base image carries that same kernel, and runs `zfs` and `zpool` up to the point where they ask for the module.
 - The `zfs` userspace links against `libtirpc`, which musl does not provide. The layer builds it for linking only and relies on the copy already in the `hadron` base image at runtime.
 - As a system extension only `/usr` of the `zfs` layer is merged, so its `/etc/zfs` is not available there; the module, tools and systemd units under `/usr` are. ZED reads its zedlets from `/etc/zfs/zed.d`, so that directory has to be provided separately.
-- A kernel module is tied to the exact kernel of the toolchain image, so such layers give `HADRON_TOOLCHAIN_VERSION` a **default value**. This lets users `docker build` the layer standalone against a newer toolchain (usually a newer kernel) by overriding it; CI still supplies it centrally from `docker-bake.hcl`. The consumer must run a Hadron release whose kernel matches this toolchain.
+- A kernel module is tied to the exact kernel of the toolchain image, so such layers give `HADRON_TOOLCHAIN_VERSION` a **default value**. This lets users `docker build` the layer standalone against another toolchain by overriding it. CI supplies it from `docker-bake.hcl`, once per kernel, as described below.
+
+#### One build per kernel
+
+A module only loads on the exact kernel it was built against: the vermagic string must match, and the symbol versions change between patch releases, so a module built for 7.3.6 does not load on 7.3.5 or 7.3.7. Hadron ships a new kernel often, and a node does not always run the newest Hadron, so each kernel-module layer is built for several kernels and each build is published under its own tag.
+
+- **Which layers.** `KERNEL_LAYERS` in [`docker-bake.hcl`](docker-bake.hcl) names them (`drbd` and `zfs` today), each with the range of kernels its pinned upstream version builds against, as a semver constraint. It is the one place a layer opts in: the workflows read it and need no change.
+- **Which kernels.** `KERNELS` in the same file lists the kernel of the newest Hadron release and the three distinct kernels Hadron shipped before it, newest first. Each entry names the kernel and the Hadron release whose `hadron-toolchain` image ships it; when several releases shipped the same kernel it names the newest of them, and a kernel no release shipped is not listed. A layer is built for every kernel of the list inside its range. A kernel outside it is skipped with a warning in the CI run, and the build goes on.
+- **Tags and labels.** Each build is published as `<software-version>-k<kernel-version>`, for example `ghcr.io/kairos-io/hadron-layers/drbd:9.3.5-k7.3.8`, and carries `io.kairos.hadron.layer.kernel-version` and `io.kairos.hadron.layer.kernel-compat` set to that exact kernel. The plain `<software-version>` tag (`drbd:9.3.5`) keeps being published and points at the build for the newest kernel the layer builds for, so existing references keep working. Pick the tag that matches `uname -r` on the node, without the `-hadron` suffix:
+
+  ```dockerfile
+  FROM ghcr.io/kairos-io/hadron:v0.7.1
+  COPY --from=ghcr.io/kairos-io/hadron-layers/drbd:9.3.5-k7.3.6 / /
+  ```
+
+- **When it rebuilds.** The autobumper reads `ARG KERNEL_VERSION=` from the Dockerfile of each Hadron release (`.github/scripts/hadron-kernels.sh`, run by `updatecli.d/toolchain.yaml`). When Hadron ships a new kernel, its pull request adds the entry and drops the oldest. Merging it builds and publishes every kernel-module layer for the new kernel, even when the software version did not change. A new upstream version of a layer is built for every kernel of the list.
+- **What is not rebuilt.** A build whose tag is already published from the same recipe is skipped, so a run only builds what is missing or changed. The recipe is a hash of the layer directory and of its resolved bake target, published as the label `io.kairos.hadron.layer.recipe`; any change to the layer, a bumped dependency included, rebuilds it for every kernel. A manual run of the build workflow with `rebuild` set rebuilds every kernel build. The other layers are built on every run as before.
+- **zfs.** OpenZFS declares the newest kernel series each release supports (`Linux-Maximum` in its `META` file), and refuses to build against a newer one. `ZFS_LINUX_MAXIMUM` in `docker-bake.hcl` holds that value, and `updatecli.d/zfs.yaml` moves it together with `ZFS_VERSION`, so the `zfs` layer is built for the kernels its OpenZFS release supports and skipped with a warning for the others. This replaces the old `ZFS_HADRON_VERSION` pin, which held the layer on one older Hadron release.
+- **Locally.** `docker buildx bake --print drbd` shows every kernel build of a layer, `docker buildx bake drbd` builds them all and `docker buildx bake drbd-k7-3-8` builds one. The test stage checks that the module was built for the kernel the target is labelled with, so a `KERNELS` entry that names the wrong release fails the build.
+
+To make a new layer kernel-dependent, add it to `KERNEL_LAYERS` and write its target like the `drbd` one: `name = kernel_target("<layer>", k)`, `matrix = { k = kernels_for("<layer>") }`, `HADRON_TOOLCHAIN_VERSION = k.hadron` and `KERNEL_VERSION = k.version` in its arguments, labels merged with `kernel_labels(k)` and `tags = kernel_tags("<layer>", k)`. `.github/workflows/build_test.sh` refuses a layer that does one without the other.
 
 ## Toolchain and base versions
 
-`HADRON_VERSION` is defined **once** in [`docker-bake.hcl`](docker-bake.hcl) and names the Hadron release for both images: the `hadron-toolchain` image a layer is built from and the `hadron` base image its test stage runs on. They come from the same release, so they must not differ. The bake file hands the value to each Dockerfile as the `HADRON_TOOLCHAIN_VERSION` and `HADRON_VERSION` build arguments. Updatecli bumps it, and no Dockerfile needs touching. All layers pick up the new version on the next build. The `zfs` layer is the one exception, see `ZFS_HADRON_VERSION` in the bake file.
+`HADRON_VERSION` is defined **once** in [`docker-bake.hcl`](docker-bake.hcl) and names the Hadron release for both images: the `hadron-toolchain` image a layer is built from and the `hadron` base image its test stage runs on. They come from the same release, so they must not differ. The bake file hands the value to each Dockerfile as the `HADRON_TOOLCHAIN_VERSION` and `HADRON_VERSION` build arguments. Updatecli bumps it, and no Dockerfile needs touching. All layers pick up the new version on the next build. The kernel-module layers are built from the Hadron release of each entry of `KERNELS` instead, see [One build per kernel](#one-build-per-kernel).
 
 ## Automation
 
 - **Build & publish** – `.github/workflows/build.yml` runs on every push to `main` via `docker buildx bake`, building multi-arch images (`linux/amd64`, `linux/arm64`) and pushing to GHCR. It also builds `main` at 04:00 UTC every Sunday, Tuesday and Thursday, so a merge that started no push run, or a push run that failed, is still published within a few days.
-- **Version bumping** – `.github/workflows/autobumper.yml` runs daily, using [updatecli](https://www.updatecli.io/) to open PRs for new upstream releases (toolchain, git, gpg, fwupd, drbd, zfs, tailscale, htop, smartmontools, qemu-guest-agent, open-vm-tools). Renovate handles action pins and other dependencies.
+- **Version bumping** – `.github/workflows/autobumper.yml` runs daily, using [updatecli](https://www.updatecli.io/) to open PRs for new upstream releases (toolchain, git, gpg, fwupd, drbd, zfs, tailscale, htop, smartmontools, qemu-guest-agent, open-vm-tools). The toolchain bump also keeps the `KERNELS` list in step with the Hadron releases. Renovate handles action pins and other dependencies.
 - **Bot pull requests** – the pull requests the autobumper opens are reviewed and merged like any other pull request. There is no workflow that approves or merges them.
 - **Releases page** – `.github/workflows/pages.yml` regenerates [`releases.json`](https://kairos-io.github.io/hadron-layers/releases.json) from the GHCR package versions API and deploys `site/index.html` to GitHub Pages after every successful main/tag build.
 

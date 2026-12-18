@@ -120,9 +120,17 @@ COPY --from=utils-builder  /dest/            /
 # + executable bit instead. The toolchain image is reused as the test base
 # because it is already pulled during the build and ships kmod (modinfo).
 FROM ghcr.io/kairos-io/hadron-toolchain:${HADRON_TOOLCHAIN_VERSION} AS test
+# KERNEL_VERSION is the kernel docker-bake.hcl labels and tags this build with.
+# The module must have been built for that kernel, so a KERNELS entry that
+# names the wrong Hadron release fails here instead of publishing a mislabelled
+# image. A standalone build that does not pass it skips the check.
+ARG KERNEL_VERSION
 COPY --from=default / /
 RUN set -eux; \
     kver=$(ls /lib/modules); \
+    if [ -n "${KERNEL_VERSION}" ]; then \
+      case "${kver}" in "${KERNEL_VERSION}"|"${KERNEL_VERSION}"[-+]*) ;; *) echo "module built for ${kver}, expected kernel ${KERNEL_VERSION}" >&2; exit 1 ;; esac; \
+    fi; \
     drbd_ko=$(find "/lib/modules/${kver}/updates" \( -name 'drbd.ko' -o -name 'drbd.ko.zst' \) | head -1); \
     test -n "${drbd_ko}"; \
     modinfo "${drbd_ko}" | grep -qi '^version:'; \

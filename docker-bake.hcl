@@ -13,31 +13,52 @@ variable "HADRON_VERSION" {
   default = "v0.8.1"
 }
 
-# HADRON_KERNEL_SERIES is the kernel series the HADRON_VERSION release ships
-# (v0.6.7 ships kernel 7.3.5). The kernel module layers (drbd) put it in their
-# kernel-compat label. updatecli moves it together with HADRON_VERSION, from
-# the KERNEL_VERSION of the Hadron release (updatecli.d/toolchain.yaml).
-variable "HADRON_KERNEL_SERIES" {
-  default = "7.3.x"
+# KERNELS is the list of kernels the kernel-module layers (KERNEL_LAYERS
+# below) are built for, newest first: the kernel of the newest Hadron release
+# and the three distinct kernels Hadron shipped before it. A kernel module only
+# loads on the exact kernel it was built against, so a node that has not
+# upgraded to the newest Hadron still finds a build for its kernel.
+#
+# Each entry names the kernel version and the Hadron release whose
+# hadron-toolchain image ships it. When several releases shipped the same
+# kernel, the entry names the newest of them. A kernel no release shipped is
+# not listed. updatecli.d/toolchain.yaml rewrites the lines between the BEGIN
+# and END markers from the KERNEL_VERSION build argument of each Hadron
+# release's Dockerfile (.github/scripts/hadron-kernels.sh), so a new Hadron
+# kernel arrives as a pull request that adds an entry and drops the oldest.
+variable "KERNELS" {
+  # BEGIN KERNELS
+  default = [
+    { version = "7.3.8", hadron = "v0.8.1" },
+    { version = "7.3.7", hadron = "v0.8.0" },
+    { version = "7.3.6", hadron = "v0.7.1" },
+    { version = "7.3.5", hadron = "v0.7.0" },
+  ]
+  # END KERNELS
 }
 
-# ZFS_HADRON_VERSION pins the zfs layer to the Hadron release whose kernel it
-# is built against, apart from HADRON_VERSION. OpenZFS 2.4.4, the newest
-# release, supports kernels up to 7.2 (META: Linux-Maximum 7.2); Hadron v0.6.2
-# and later ship kernel 7.3.x, which no OpenZFS release supports yet. v0.6.1
-# (kernel 7.2.11) is the newest Hadron release 2.4.4 can be built against.
-# updatecli tracks HADRON_VERSION by exact name and leaves this one alone.
-# Move it when OpenZFS releases a version that supports the kernel of a newer
-# Hadron.
-variable "ZFS_HADRON_VERSION" {
-  default = "v0.6.1"
+# ZFS_LINUX_MAXIMUM is the newest kernel series the pinned OpenZFS release
+# supports, the Linux-Maximum line of its META file. configure refuses a newer
+# kernel. updatecli.d/zfs.yaml moves it together with ZFS_VERSION.
+variable "ZFS_LINUX_MAXIMUM" {
+  default = "7.3"
 }
 
-# ZFS_KERNEL_SERIES is the kernel series ZFS_HADRON_VERSION ships (7.2.11 for
-# v0.6.1). updatecli leaves it alone like ZFS_HADRON_VERSION, so move the two
-# together by hand.
-variable "ZFS_KERNEL_SERIES" {
-  default = "7.2.x"
+# KERNEL_LAYERS marks the layers that ship an out-of-tree kernel module, and
+# is the one place a layer opts in. Each name maps to the range of kernels its
+# pinned upstream version builds against, as a semver constraint. The layer is
+# built once per kernel of KERNELS inside that range. A kernel outside it is
+# skipped, and CI prints a warning for that pair instead of failing.
+#
+# To make a layer kernel-dependent, add it here and write its target like the
+# drbd one: matrix over kernels_for(<layer>), labels merged with
+# kernel_labels(k), tags from kernel_tags(<layer>, k). The workflows read this
+# variable, so they need no change.
+variable "KERNEL_LAYERS" {
+  default = {
+    drbd = "*"
+    zfs  = "<= ${ZFS_LINUX_MAXIMUM}.x"
+  }
 }
 
 variable "REGISTRY" {
@@ -74,6 +95,8 @@ variable "PLATFORMS" {
 #   io.kairos.hadron.layer.status         stable, beta or alpha (default stable)
 #   io.kairos.hadron.layer.hadron-compat  semver range of Hadron, e.g. ">=0.6.1" (default *)
 #   io.kairos.hadron.layer.kernel-compat  semver range of the kernel (default *)
+# A kernel-module layer gets kernel-compat from kernel_labels() below, set to
+# the exact kernel it was built for.
 function "common_labels" {
   params = [title, description, support]
   result = {
@@ -87,8 +110,54 @@ function "common_labels" {
   }
 }
 
+# The entries of KERNELS that a kernel-module layer builds for: those inside
+# the kernel range KERNEL_LAYERS gives it, newest first.
+function "kernels_for" {
+  params = [layer]
+  result = [for k in KERNELS : k if semvercmp(k.version, KERNEL_LAYERS[layer])]
+}
+
+# Bake target name of one kernel build of a layer, drbd-k7-3-8 for kernel
+# 7.3.8. A target name cannot hold a dot. `docker buildx bake drbd` builds
+# every kernel of the layer, `docker buildx bake drbd-k7-3-8` one of them.
+function "kernel_target" {
+  params = [layer, k]
+  result = "${layer}-k${replace(k.version, ".", "-")}"
+}
+
+# Labels of one kernel build. A module binds to the exact kernel it was built
+# against (vermagic and symbol versions differ between patch releases), so
+# kernel-compat names that exact kernel, not a series. base.name is the
+# toolchain release of this kernel rather than HADRON_VERSION.
+function "kernel_labels" {
+  params = [k]
+  result = {
+    "org.opencontainers.image.base.name"   = "ghcr.io/kairos-io/hadron-toolchain:${k.hadron}"
+    "io.kairos.hadron.layer.kernel-compat"  = k.version
+    "io.kairos.hadron.layer.kernel-version" = k.version
+  }
+}
+
+# Tags of one kernel build: <version>-k<kernel> for every kernel, and the plain
+# <version> as well for the newest kernel the layer builds for, so a reference
+# without the suffix keeps working. CI applies the same scheme to the software
+# version it reads from the Dockerfile; TAG stands in for it here.
+function "kernel_tags" {
+  params = [layer, k]
+  result = concat(
+    ["${REGISTRY}/${layer}:${TAG}-k${k.version}"],
+    k.version == kernels_for(layer)[0].version ? ["${REGISTRY}/${layer}:${TAG}"] : [],
+  )
+}
+
+# A kernel-module layer with no kernel in its range has no target at all, and
+# bake refuses a group that names a missing target, so only the layers with at
+# least one kernel build are listed.
 group "default" {
-  targets = ["git", "gpg", "fwupd", "drbd", "zfs", "tailscale", "htop", "smartmontools", "qemu-guest-agent", "containerd-shim-wasmtime", "containerd-shim-spin", "open-vm-tools"]
+  targets = concat(
+    ["git", "gpg", "fwupd", "tailscale", "htop", "smartmontools", "qemu-guest-agent", "containerd-shim-wasmtime", "containerd-shim-spin", "open-vm-tools"],
+    [for layer, range in KERNEL_LAYERS : layer if length(kernels_for(layer)) > 0],
+  )
 }
 
 target "git" {
@@ -130,44 +199,45 @@ target "fwupd" {
   tags      = ["${REGISTRY}/fwupd:${TAG}"]
 }
 
+# Built once per kernel of kernels_for("drbd"), see KERNEL_LAYERS.
 target "drbd" {
+  name       = kernel_target("drbd", k)
+  matrix     = { k = kernels_for("drbd") }
   context    = "drbd"
   dockerfile = "Dockerfile"
   target     = "default"
   args = {
-    HADRON_TOOLCHAIN_VERSION = HADRON_VERSION
+    HADRON_TOOLCHAIN_VERSION = k.hadron
+    KERNEL_VERSION           = k.version
   }
   labels = merge(
     common_labels("drbd", "Out-of-tree DRBD 9 kernel module and drbd-utils", "official"),
-    {
-      # The module is built for the kernel of the toolchain image and only
-      # loads on a Hadron that ships a kernel of the same series.
-      "io.kairos.hadron.layer.kernel-compat" = HADRON_KERNEL_SERIES
-    },
+    kernel_labels(k),
   )
   platforms = PLATFORMS
-  tags      = ["${REGISTRY}/drbd:${TAG}"]
+  tags      = kernel_tags("drbd", k)
 }
 
+# Built once per kernel of kernels_for("zfs"): the kernels of KERNELS that the
+# pinned OpenZFS release supports (ZFS_LINUX_MAXIMUM). Each build is tested on
+# the hadron base image of the same release as its toolchain.
 target "zfs" {
+  name       = kernel_target("zfs", k)
+  matrix     = { k = kernels_for("zfs") }
   context    = "zfs"
   dockerfile = "Dockerfile"
   target     = "default"
   args = {
-    HADRON_TOOLCHAIN_VERSION = ZFS_HADRON_VERSION
-    HADRON_VERSION           = ZFS_HADRON_VERSION
+    HADRON_TOOLCHAIN_VERSION = k.hadron
+    HADRON_VERSION           = k.hadron
+    KERNEL_VERSION           = k.version
   }
   labels = merge(
     common_labels("zfs", "OpenZFS kernel module and userspace tools", "official"),
-    {
-      "org.opencontainers.image.base.name" = "ghcr.io/kairos-io/hadron-toolchain:${ZFS_HADRON_VERSION}"
-      # The module is built for the kernel of the toolchain image and only
-      # loads on a Hadron that ships a kernel of the same series.
-      "io.kairos.hadron.layer.kernel-compat" = ZFS_KERNEL_SERIES
-    },
+    kernel_labels(k),
   )
   platforms = PLATFORMS
-  tags      = ["${REGISTRY}/zfs:${TAG}"]
+  tags      = kernel_tags("zfs", k)
 }
 
 target "htop" {
