@@ -22,7 +22,7 @@ ARG GLIB_VERSION=2.90.2
 RUN GLIB_SERIES="${GLIB_VERSION%.*}" && \
     curl -fL "https://download.gnome.org/sources/glib/${GLIB_SERIES}/glib-${GLIB_VERSION}.tar.xz" -o glib.tar.xz
 
-ARG PCRE2_VERSION=10.49
+ARG PCRE2_VERSION=10.50
 RUN curl -fL https://github.com/PCRE2Project/pcre2/releases/download/pcre2-${PCRE2_VERSION}/pcre2-${PCRE2_VERSION}.tar.gz -o pcre2.tar.gz
 
 ARG LIBXMLB_VERSION=0.3.30
